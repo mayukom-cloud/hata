@@ -417,6 +417,7 @@ main{padding:16px; max-width:640px; margin:0 auto;}
             <input type="text" id="newFieldInput" placeholder="例）北畑・トマト">
             <button type="button" class="btn btn-outline" id="addFieldBtn">追加</button>
           </div>
+          <button type="button" class="link-btn" id="restoreFieldsBtn">↺ 過去の記録から圃場一覧を復元する</button>
         </div>
       </div>
       <div class="field">
@@ -589,6 +590,7 @@ main{padding:16px; max-width:640px; margin:0 auto;}
         <button type="button" data-range="last7">直近7日</button>
       </div>
       <button class="btn btn-primary" id="rangeExportBtn">📊 期間内の未転記分をまとめて転記</button>
+      <button class="btn btn-outline btn-block" id="rangeExportAllBtn" style="margin-top:10px;">📊 転記済みも含めて期間内をすべて転記</button>
       <div class="sheet-export-status" id="rangeExportStatus"></div>
     </div>
 
@@ -930,7 +932,7 @@ function renderFieldUI(list){
 
   const mgrList = document.getElementById('fieldManagerList');
   if(list.length===0){
-    mgrList.innerHTML = `<div class="field-manager-empty">登録された圃場がありません。下から追加してください。</div>`;
+    mgrList.innerHTML = `<div class="field-manager-empty">登録された圃場がありません。下から追加するか、「過去の記録から圃場一覧を復元する」を押してください。</div>`;
   } else {
     mgrList.innerHTML = list.map(f=>`
       <div class="field-manager-row">
@@ -945,6 +947,23 @@ function renderFieldUI(list){
         showToast('削除しました');
       });
     });
+  }
+}
+async function restoreFieldsFromEntries(){
+  const btn = document.getElementById('restoreFieldsBtn');
+  btn.disabled = true;
+  try{
+    const snap = await getDocs(query(entriesCol(), orderBy('date','desc'), limit(3000)));
+    const names = [...new Set(snap.docs.map(d=> (d.data().field||'').trim()).filter(Boolean))];
+    if(names.length===0){ showToast('過去の記録に圃場名が見つかりませんでした'); return; }
+    if(!confirm(`過去の記録から次の圃場 ${names.length}件 を一覧に戻します。\n\n${names.join('\n')}`)) return;
+    await setDoc(metaFieldsRef(), {list: arrayUnion(...names)}, {merge:true});
+    showToast(`圃場を${names.length}件復元しました`);
+  }catch(e){
+    console.error(e);
+    showToast('復元に失敗しました（電波を確認してください）');
+  }finally{
+    btn.disabled = false;
   }
 }
 async function addField(name){
@@ -2152,7 +2171,8 @@ function setQuickRange(kind){
   document.getElementById('rangeExportStatus').textContent = '';
 }
 
-async function exportRangeToSheet(){
+async function exportRangeToSheet(includeExported){
+  includeExported = includeExported === true;
   const status = document.getElementById('rangeExportStatus');
   let from = document.getElementById('rangeFrom').value;
   let to = document.getElementById('rangeTo').value;
@@ -2160,24 +2180,32 @@ async function exportRangeToSheet(){
   if(from > to){ [from, to] = [to, from]; }
   if(!currentSheetId){ status.textContent = '⚙設定からスプレッドシートIDを登録してください。'; return; }
 
-  const btn = document.getElementById('rangeExportBtn');
-  btn.disabled = true;
+  const btns = [document.getElementById('rangeExportBtn'), document.getElementById('rangeExportAllBtn')];
+  btns.forEach(b=> b.disabled = true);
   status.textContent = '記録を集めています...';
   try{
     const q = query(entriesCol(), where('date','>=',from), where('date','<=',to));
     const snap = await getDocs(q);
     const all = snap.docs.map(d=>({id:d.id, ...d.data()}));
     if(all.length===0){ status.textContent = 'この期間の記録はありません。'; return; }
-    const inProgressCount = all.filter(e=> e.status==='in_progress' && !e.exportedToSheet).length;
-    const pending = all.filter(e=> !e.exportedToSheet && e.status!=='in_progress')
+    const inProgressCount = all.filter(e=> e.status==='in_progress' && (includeExported || !e.exportedToSheet)).length;
+    const pending = all.filter(e=> (includeExported || !e.exportedToSheet) && e.status!=='in_progress')
       .sort((a,b)=> (a.date||'').localeCompare(b.date||'') || (a.start||'').localeCompare(b.start||''));
-    const alreadyCount = all.filter(e=> e.exportedToSheet).length;
+    const alreadyCount = includeExported ? 0 : all.filter(e=> e.exportedToSheet).length;
+    const reexportCount = includeExported ? pending.filter(e=> e.exportedToSheet).length : 0;
+    if(pending.length===0 && includeExported){
+      status.textContent = `転記できる記録はありません${inProgressCount>0?`（作業中${inProgressCount}件）`:''}。`;
+      return;
+    }
     if(pending.length===0){
       status.textContent = `未転記の記録はありません（転記済み${alreadyCount}件${inProgressCount>0?`／作業中${inProgressCount}件`:''}）。`;
       return;
     }
     const dayCount = new Set(pending.map(e=>e.date)).size;
-    if(!confirm(`${dispDate(from)} 〜 ${dispDate(to)}\n未転記の記録 ${pending.length}件（${dayCount}日分）を転記します。よろしいですか？`)){
+    const msg = includeExported
+      ? `${dispDate(from)} 〜 ${dispDate(to)}\n転記済みも含めて ${pending.length}件（${dayCount}日分）を転記します。\n\nうち${reexportCount}件はすでに転記済みのため、シートに同じ行が重複して追加されます。必要に応じて、シート側の古い行を削除してください。\n\nよろしいですか？`
+      : `${dispDate(from)} 〜 ${dispDate(to)}\n未転記の記録 ${pending.length}件（${dayCount}日分）を転記します。よろしいですか？`;
+    if(!confirm(msg)){
       status.textContent = '';
       return;
     }
@@ -2187,13 +2215,13 @@ async function exportRangeToSheet(){
     await Promise.all(pending.map(e =>
       updateDoc(doc(entriesCol(), e.id), {exportedToSheet: true}).catch(err=>console.error('mark exported failed', err))
     ));
-    status.textContent = `✅ ${pending.length}件（${dayCount}日分）を転記しました${alreadyCount>0 ? `／${alreadyCount}件は転記済みのためスキップ` : ''}${inProgressCount>0 ? `／作業中${inProgressCount}件は未転記` : ''}`;
+    status.textContent = `✅ ${pending.length}件（${dayCount}日分）を転記しました${reexportCount>0 ? `（うち再転記${reexportCount}件）` : ''}${alreadyCount>0 ? `／${alreadyCount}件は転記済みのためスキップ` : ''}${inProgressCount>0 ? `／作業中${inProgressCount}件は未転記` : ''}`;
     showToast('まとめて転記しました');
   }catch(e){
     console.error(e);
     status.textContent = sheetErrorMessage(e);
   }finally{
-    btn.disabled = false;
+    btns.forEach(b=> b.disabled = false);
   }
 }
 
@@ -2346,6 +2374,7 @@ function bindTabEvents(){
   document.getElementById('manageFieldsBtn').addEventListener('click', ()=>{
     document.getElementById('fieldManager').classList.toggle('open');
   });
+  document.getElementById('restoreFieldsBtn').addEventListener('click', restoreFieldsFromEntries);
   document.getElementById('addFieldBtn').addEventListener('click', async ()=>{
     const input = document.getElementById('newFieldInput');
     const name = input.value.trim();
@@ -2409,7 +2438,8 @@ function bindTabEvents(){
   document.getElementById('reportDate').addEventListener('change', subscribeReport);
   document.getElementById('printBtn').addEventListener('click', preparePrint);
   document.getElementById('sheetExportBtn').addEventListener('click', exportToSheet);
-  document.getElementById('rangeExportBtn').addEventListener('click', exportRangeToSheet);
+  document.getElementById('rangeExportBtn').addEventListener('click', ()=> exportRangeToSheet(false));
+  document.getElementById('rangeExportAllBtn').addEventListener('click', ()=> exportRangeToSheet(true));
   document.querySelectorAll('[data-range]').forEach(b=>{
     b.addEventListener('click', ()=> setQuickRange(b.dataset.range));
   });
